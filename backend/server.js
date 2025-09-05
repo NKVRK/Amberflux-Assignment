@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
-const sqlite3 = require('sqlite3').verbose();
+const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 
@@ -11,18 +11,27 @@ const PORT = process.env.PORT || 5000;
 // Middleware
 app.use(cors());
 app.use(express.json());
-app.use('/uploads', express.static('uploads'));
 
-// Ensure uploads directory exists
-if (!fs.existsSync('uploads')) {
-  fs.mkdirSync('uploads');
+// Ensure uploads directory exists in the correct location
+const uploadsDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadsDir)) {
+  fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-// Database setup
-const db = new sqlite3.Database(process.env.NODE_ENV === 'production' ? ':memory:' : 'database.db');
+app.use('/uploads', express.static(uploadsDir));
+
+// Database setup - use in-memory database for production
+let db;
+if (process.env.NODE_ENV === 'production') {
+  db = new Database(':memory:');
+  console.log('Using in-memory database for production');
+} else {
+  db = new Database(path.join(__dirname, 'database.db'));
+  console.log('Using file-based database for development');
+}
 
 // Create recordings table if it doesn't exist
-db.run(`
+db.exec(`
   CREATE TABLE IF NOT EXISTS recordings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     filename TEXT NOT NULL,
@@ -32,10 +41,16 @@ db.run(`
   )
 `);
 
+// Prepare SQL statements
+const insertRecording = db.prepare('INSERT INTO recordings (filename, filepath, filesize) VALUES (?, ?, ?)');
+const getAllRecordings = db.prepare('SELECT * FROM recordings ORDER BY createdAt DESC');
+const getRecordingById = db.prepare('SELECT * FROM recordings WHERE id = ?');
+const deleteRecordingById = db.prepare('DELETE FROM recordings WHERE id = ?');
+
 // Configure multer for file uploads
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    cb(null, 'uploads/');
+    cb(null, uploadsDir);
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
@@ -72,7 +87,11 @@ app.use((error, req, res, next) => {
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'OK', message: 'Server is running' });
+  res.json({ 
+    status: 'OK', 
+    message: 'Server is running',
+    environment: process.env.NODE_ENV || 'development'
+  });
 });
 
 // Upload recording
@@ -84,30 +103,26 @@ app.post('/api/recordings', upload.single('video'), (req, res) => {
 
     const { filename, path: filepath, size } = req.file;
     
-    db.run(
-      'INSERT INTO recordings (filename, filepath, filesize) VALUES (?, ?, ?)',
-      [filename, filepath, size],
-      function(err) {
-        if (err) {
-          // Delete the uploaded file if DB operation fails
-          if (fs.existsSync(filepath)) {
-            fs.unlinkSync(filepath);
-          }
-          return res.status(500).json({ error: 'Failed to save recording metadata' });
-        }
-        
-        res.status(201).json({
-          message: 'Recording uploaded successfully',
-          recording: {
-            id: this.lastID,
-            filename,
-            filepath,
-            filesize: size,
-            createdAt: new Date().toISOString()
-          }
-        });
-      }
-    );
+    // Store relative path in database
+    const relativePath = path.relative(__dirname, filepath);
+    
+    // Use transaction for atomic operation
+    const result = db.transaction(() => {
+      const info = insertRecording.run(filename, relativePath, size);
+      return {
+        id: info.lastInsertRowid,
+        filename,
+        filepath: relativePath,
+        filesize: size,
+        createdAt: new Date().toISOString()
+      };
+    })();
+    
+    res.status(201).json({
+      message: 'Recording uploaded successfully',
+      recording: result
+    });
+    
   } catch (error) {
     // Delete the uploaded file if any error occurs
     if (req.file && req.file.path && fs.existsSync(req.file.path)) {
@@ -120,25 +135,21 @@ app.post('/api/recordings', upload.single('video'), (req, res) => {
 
 // Get all recordings
 app.get('/api/recordings', (req, res) => {
-  db.all('SELECT * FROM recordings ORDER BY createdAt DESC', (err, rows) => {
-    if (err) {
-      console.error('Database error:', err);
-      return res.status(500).json({ error: 'Failed to fetch recordings' });
-    }
-    
-    res.json(rows);
-  });
+  try {
+    const recordings = getAllRecordings.all();
+    res.json(recordings);
+  } catch (error) {
+    console.error('Database error:', error);
+    res.status(500).json({ error: 'Failed to fetch recordings' });
+  }
 });
 
 // Get specific recording
 app.get('/api/recordings/:id', (req, res) => {
   const { id } = req.params;
   
-  db.get('SELECT * FROM recordings WHERE id = ?', [id], (err, row) => {
-    if (err) {
-      console.error('Database error:', err);
-      return res.status(500).json({ error: 'Failed to fetch recording' });
-    }
+  try {
+    const row = getRecordingById.get(id);
     
     if (!row) {
       return res.status(404).json({ error: 'Recording not found' });
@@ -151,39 +162,34 @@ app.get('/api/recordings/:id', (req, res) => {
       return res.status(404).json({ error: 'File not found on server' });
     }
     
-    try {
-      // Set headers for video playback
-      res.setHeader('Content-Type', 'video/webm');
-      res.setHeader('Content-Disposition', `inline; filename="${row.filename}"`);
-      
-      // Create read stream and handle errors
-      const readStream = fs.createReadStream(filePath);
-      
-      readStream.on('error', (error) => {
-        console.error('File stream error:', error);
-        if (!res.headersSent) {
-          res.status(500).json({ error: 'Error streaming file' });
-        }
-      });
-      
-      readStream.pipe(res);
-      
-    } catch (error) {
-      console.error('File handling error:', error);
-      res.status(500).json({ error: 'Error processing file' });
-    }
-  });
+    // Set headers for video playback
+    res.setHeader('Content-Type', 'video/webm');
+    res.setHeader('Content-Disposition', `inline; filename="${row.filename}"`);
+    
+    // Create read stream and handle errors
+    const readStream = fs.createReadStream(filePath);
+    
+    readStream.on('error', (error) => {
+      console.error('File stream error:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Error streaming file' });
+      }
+    });
+    
+    readStream.pipe(res);
+    
+  } catch (error) {
+    console.error('File handling error:', error);
+    res.status(500).json({ error: 'Error processing file' });
+  }
 });
 
 // Download specific recording
 app.get('/api/recordings/:id/download', (req, res) => {
   const { id } = req.params;
   
-  db.get('SELECT * FROM recordings WHERE id = ?', [id], (err, row) => {
-    if (err) {
-      console.error('Database error:', err);
-      return res.status(500).json({ error: 'Failed to fetch recording' });
-    }
+  try {
+    const row = getRecordingById.get(id);
     
     if (!row) {
       return res.status(404).json({ error: 'Recording not found' });
@@ -196,39 +202,34 @@ app.get('/api/recordings/:id/download', (req, res) => {
       return res.status(404).json({ error: 'File not found on server' });
     }
     
-    try {
-      // Set headers to force download
-      res.setHeader('Content-Type', 'video/webm');
-      res.setHeader('Content-Disposition', `attachment; filename="${row.filename}"`);
-      
-      // Create read stream and pipe to response
-      const readStream = fs.createReadStream(filePath);
-      
-      readStream.on('error', (error) => {
-        console.error('File stream error:', error);
-        if (!res.headersSent) {
-          res.status(500).json({ error: 'Error downloading file' });
-        }
-      });
-      
-      readStream.pipe(res);
-      
-    } catch (error) {
-      console.error('File handling error:', error);
-      res.status(500).json({ error: 'Error processing file download' });
-    }
-  });
+    // Set headers to force download
+    res.setHeader('Content-Type', 'video/webm');
+    res.setHeader('Content-Disposition', `attachment; filename="${row.filename}"`);
+    
+    // Create read stream and pipe to response
+    const readStream = fs.createReadStream(filePath);
+    
+    readStream.on('error', (error) => {
+      console.error('File stream error:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Error downloading file' });
+      }
+    });
+    
+    readStream.pipe(res);
+    
+  } catch (error) {
+    console.error('File handling error:', error);
+    res.status(500).json({ error: 'Error processing file download' });
+  }
 });
 
 // Delete a recording
 app.delete('/api/recordings/:id', (req, res) => {
   const { id } = req.params;
   
-  db.get('SELECT * FROM recordings WHERE id = ?', [id], (err, row) => {
-    if (err) {
-      console.error('Database error:', err);
-      return res.status(500).json({ error: 'Failed to find recording' });
-    }
+  try {
+    const row = getRecordingById.get(id);
     
     if (!row) {
       return res.status(404).json({ error: 'Recording not found' });
@@ -246,15 +247,14 @@ app.delete('/api/recordings/:id', (req, res) => {
     }
     
     // Delete the record from database
-    db.run('DELETE FROM recordings WHERE id = ?', [id], function(err) {
-      if (err) {
-        console.error('Database error:', err);
-        return res.status(500).json({ error: 'Failed to delete recording' });
-      }
-      
-      res.json({ message: 'Recording deleted successfully' });
-    });
-  });
+    deleteRecordingById.run(id);
+    
+    res.json({ message: 'Recording deleted successfully' });
+    
+  } catch (error) {
+    console.error('Database error:', error);
+    res.status(500).json({ error: 'Failed to delete recording' });
+  }
 });
 
 // Start server
@@ -266,11 +266,9 @@ app.listen(PORT, () => {
 // Graceful shutdown
 process.on('SIGINT', () => {
   console.log('Shutting down gracefully');
-  db.close((err) => {
-    if (err) {
-      console.error(err.message);
-    }
+  if (db) {
+    db.close();
     console.log('Database connection closed.');
-    process.exit(0);
-  });
+  }
+  process.exit(0);
 });
